@@ -384,7 +384,7 @@ class SigapApiHandler(http.server.BaseHTTPRequestHandler):
         # 1. Handshake & Status Sistem: GET /health atau /api/status
         if path in ("/health", "/api/status", "/api/ping"):
             pending_count = hitung_baris_csv(ACTIVE_CSV)
-            baterai_val = 85
+            baterai_val = None
             if _APP_REF is not None:
                 bat = getattr(_APP_REF, "baterai", None)
                 if bat is not None and getattr(bat, "persen", None) is not None:

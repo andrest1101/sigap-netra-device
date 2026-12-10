@@ -156,6 +156,15 @@ PETAK_Y = [0, 227]         # tumpang tindih 266 px
 # penggal dari teks yang terpotong, bukan kata utuh. Batas frame asli
 # (x=0, y=0, x=1280, y=720) tidak dihitung sebagai sambungan.
 MARGIN_SAMBUNGAN = 6      # piksel, pada koordinat frame asli
+# Keputusan petak (diukur 2026-12-10 di MaixCAM):
+# - Baris yang lebih lebar dari petak akan dipenggal menjadi fragmen
+#   ("menjadi or" + "ang yang") -> pakai frame penuh.
+# - Bila semua baris muat di petak, petak memberi resolusi ~2x lebih baik
+#   untuk huruf kecil (teks kecil: 100% vs 32% akurasi kata).
+PETAK_LEBAR_MAKS = 0.90  # rasio lebar baris maksimum terhadap PETAK_W
+# A/B terukur pada 4 sampel (teks besar, teks kecil, 2 menu): penajaman
+# adaptif (unsharp/CLAHE) selalu menurunkan akurasi kata -> nonaktif.
+PENAJAMAN_OCR = False
 
 # Pemisahan kolom pada menu bertata letak dua lajur.
 #
@@ -187,6 +196,7 @@ CONF_MIN_AUTO = 0.80
 ENABLE_LAYAR = True        # True = Layar LCD Aktif | False = Layar Mati (Hemat Daya)
 ENABLE_TOUCHSCREEN = True # True = Layar Sentuh Aktif | False = Khusus Tombol Fisik A23
 ENABLE_LIDAR = True        # True = Sensor Jarak TF-Luna Aktif | False = Tanpa Sensor Jarak
+ENABLE_BATERAI = True     # True = Monitor ADS1115 (I2C5 A15/A27) Aktif | False = Non-aktif
 VOLUME_DEFAULT = 75     # Tingkat Volume Suara (10 - 100%)
 
 # Konfigurasi Pin Periferal Hardware
@@ -1834,8 +1844,8 @@ def siapkan_ocr(img, ocr, jarak=None):
     off_x = (w - nw) // 2
     off_y = (h - nh) // 2
 
-    # Jika cv2 / numpy tersedia, terapkan Penajaman Adaptif
-    if cv2 is not None and np is not None:
+    # Penajaman Adaptif hanya bila diaktifkan (PENAJAMAN_OCR).
+    if PENAJAMAN_OCR and cv2 is not None and np is not None:
         try:
             buf = img.to_bytes()
             arr = np.frombuffer(buf, dtype=np.uint8)
@@ -1969,8 +1979,14 @@ def _ocr_kotak(model, img, ox=0, oy=0, skala=1.0, jarak=None):
         except AttributeError:
             p = b.to_list()
             xs, ys = p[0::2], p[1::2]
+        try:
+            skor = o.score
+            skor = float(skor() if callable(skor) else skor)
+        except Exception:
+            skor = 0.0
         kotak.append({
             "teks": s.strip(),
+            "skor": skor,
             "box": (min(xs) / skala + ox, min(ys) / skala + oy,
                     (max(xs) - min(xs)) / skala, (max(ys) - min(ys)) / skala),
             "tinggi_asli": (core.tinggi_teks(xs, ys) / skala
@@ -1989,6 +2005,20 @@ def _ocr_frame(model, img, cb_layar=None, jarak=None):
         for z in k:
             z["terpotong"] = False
         return k, n
+
+    # Frame penuh dulu (cepat): bila ada baris yang selebar petak, pemotongan
+    # akan memenggalnya menjadi fragmen, jadi hasil frame penuh dipakai.
+    skala_penuh = min(model.ocr.input_width() / float(img.width()),
+                      model.ocr.input_height() / float(img.height()))
+    k0, n0 = _ocr_kotak(model, img, 0, 0, skala_penuh, jarak=jarak)
+    lebar_maks = max([z["box"][2] for z in k0] or [0.0])
+    if k0 and lebar_maks > PETAK_W * PETAK_LEBAR_MAKS:
+        log("OCR", "baris lebar %.0f px > %.0f -> frame penuh, tanpa petak"
+            % (lebar_maks, PETAK_W * PETAK_LEBAR_MAKS))
+        for z in k0:
+            z["terpotong"] = False
+        return k0, n0
+    log("OCR", "petak dipakai (lebar baris maks %.0f px)" % lebar_maks)
 
     skala = model.ocr.input_width() / float(PETAK_W)
     semua, n_objek, n_potong = [], 0, 0
@@ -2470,7 +2500,7 @@ class SigapApiHandler(http.server.BaseHTTPRequestHandler):
 
         if path in ("/health", "/api/status", "/api/ping"):
             pending_count = hitung_baris_csv(ACTIVE_CSV)
-            baterai_val = 85
+            baterai_val = None
             if SigapApiHandler.app_ref is not None:
                 bat = getattr(SigapApiHandler.app_ref, "baterai", None)
                 if bat is not None and getattr(bat, "persen", None) is not None:
@@ -2838,8 +2868,15 @@ class Aplikasi:
         # Saklar Spasial LiDAR TF-Luna (Pins A18/A19 di /dev/ttyS1)
         self.lidar = Lidar()
 
-        # Monitor Baterai dinonaktifkan sementara untuk fokus isolasi LiDAR
+        # Monitor Baterai ADS1115 (I2C5 A15/A27). Objek dibuat bila diaktifkan;
+        # bila I2C gagal, aktif=False sehingga jalur offline tetap aman.
         self.baterai = None
+        if ENABLE_BATERAI:
+            try:
+                self.baterai = Baterai(self.audio)
+            except Exception as e:
+                log("BATERAI", "gagal inisialisasi: %s" % e)
+                self.baterai = None
         self.terakhir_log_lidar = 0.0
 
         # Kamera Utama: Buka resolusi standar ISP (1280x720 / 1024x576 / 800x448 / 640x480)
@@ -3148,6 +3185,7 @@ class Aplikasi:
                     daftar,
                     conf=conf_uang,
                     jarak_cm=self._cloud_jarak(),
+                    frame=frames[0] if frames else None,
                 )
         elif mode in ("AUTO", "TEKS"):
             # Uang tidak ditemukan: Gerbang LiDAR memproteksi pembacaan teks
@@ -3218,6 +3256,7 @@ class Aplikasi:
                         t,
                         conf=0.9,
                         jarak_cm=self._cloud_jarak(),
+                        frame=f_simpan,
                     )
             else:
                 teks, ok = (kenapa or kenapa_t or "tidak ada teks terbaca"), False

@@ -1,9 +1,10 @@
 # Progress — SIGAP-NETRA Device
 
 > Living status file. Update after every finished task.
-> Last updated: **2026-10-22**
-> Current phase: **Cloud bridge implemented and deployed; offline test passed;
-> awaiting device Wi-Fi + device Auth password for the first cloud heartbeat**
+> Last updated: **2026-11-26**
+> Current phase: **Cloud bridge implemented and deployed; battery monitor
+> re-enabled in Python (device upload pending); awaiting device Wi-Fi + device
+> Auth password and on-device ADS1115 verification**
 
 See `AGENTS.md` for stable rules and `docs/cloud_integration.md` for the detailed
 technical plan.
@@ -21,18 +22,20 @@ technical plan.
 | `device/sigap_cloud.py` | DONE | 900+ lines; real queue + 2 workers; compiles |
 | `device/main.py` cloud integration | DONE | Import, cloud start, money/OCR hooks, command handler, idempotent stop |
 | `device/config.example.py` | DONE | Placeholder template; no secrets |
-| `device/config.py` on device | **PARTIAL** | Known values written; password still `FILL_ME_DEVICE_PASSWORD` |
+| `device/config.py` on device | DONE | All fields filled on 2026-12-10 (placeholder check only; values never printed) |
 | `device/app.yaml` cloud files | DONE | `sigap_cloud.py` + `config.example.py`; **not** `config.py` |
 | Dedicated device Auth account | DONE | Created in Firebase Console; password only on device |
 | Firestore device document | DONE | `devices/sigap-maixcam-01`; `authUid`, `members`, `settings` set |
 | Command-read prototype access | DONE | Device UID is in `members` with role `"device"` (prototype; see §6) |
 | Firestore rules/indexes | DONE | Rules compiled/released; all 5 indexes deployed |
 | Offline regression test | DONE | App boots, camera + touchscreen + API 8080 OK; cloud stays offline |
-| Device Wi-Fi/internet | **BLOCKED** | Saved profile is scanning; `wlan0` has `NO-CARRIER`; hotspot/router must be turned on |
-| Device clock | **TEMPORARY** | Manually set to 2026-10-22 11:15 UTC; resets on reboot; NTP guard exists |
-| Heartbeat test | **TODO** | Needs Wi-Fi + Auth password |
+| Device Wi-Fi/internet | DONE | Connected via hotspot `192.168.137.0/24`; internet ping verified 2026-12-10 |
+| Device clock | DONE | NTP-synced; `date -u` correct on 2026-12-10 |
+| Heartbeat test | DONE | `[CLOUD AUTH] login OK` + `[CLOUD HEARTBEAT] OK` (2026-12-10) |
 | Detection upload test | **TODO** | Needs Wi-Fi + Auth password; physical money/text test |
 | `set_volume` command test | **TODO** | Needs cloud test + headset connected |
+| ADS1115 battery monitor (Python) | DONE | `ENABLE_BATERAI = True`; deployed; ADS1115 detected at 0x48; `/health` returns `battery: 0` (verify pack/wiring) |
+| Battery shown in Flutter app | **TODO** | Device must upload real `batteryPct` via heartbeat; app correctly shows `–` while null |
 | Flutter app Firestore read | **NOT IN SCOPE HERE** | User will run `flutterfire configure`; Flutter repo untouched |
 
 ---
@@ -74,6 +77,9 @@ New module. It is telemetry-only and never blocks detection/audio:
   always `"pending"`; `distanceCm` is int or null; `confidence` is 0..1.
 - OCR upload is skipped unless the cached `settings.uploadText` is true. The
   initial value comes from `config.py`; the heartbeat response refreshes it.
+- Opt-in thumbnail upload: a small JPEG (<= 200 KB) is committed atomically
+  with the detection into `media/{detectionId}`; off unless both
+  `upload_thumbnails` in `config.py` and `settings.uploadThumbnails` are true.
 - Command polling every **30 s** via `runQuery` on the device document. Status
   transitions: `pending -> sent -> acked -> done|failed`. The query includes
   `acked` so a lost finalization response can be retried without re-executing.
@@ -157,9 +163,9 @@ Health response observed:
  "ip": "127.0.1.1", "port": 8080}
 ```
 
-The `battery: 85` is a fallback in `sigap_api_server.py`, not a real reading.
-The app currently sets `self.baterai = None`; the cloud heartbeat sends
-`batteryPct: null` rather than pretending 85 is real.
+The old `battery: 85` was a hardcoded fallback, not a real reading. Since
+2026-11-26 it is `null` until the ADS1115 is read successfully; the cloud
+heartbeat likewise sends `batteryPct: null` rather than pretending 85 is real.
 
 ---
 
@@ -287,14 +293,18 @@ Only if the user explicitly wants OCR telemetry:
    first heartbeat does not drop text).
 3. Restart the app and re-test. OCR text is capped at 500 characters.
 
-Thumbnail upload remains unimplemented.
+Thumbnail upload exists but is opt-in and untested end-to-end: keep
+`settings.uploadThumbnails` false until it is verified in the app.
 
 ---
 
 ## 7. Known limitations / notes
 
-- Battery monitor is disabled (`self.baterai = None`); `batteryPct` is null.
-  The local API’s `battery: 85` is a fallback, not a real measurement.
+- Battery monitor was disabled (`self.baterai = None`) until 2026-11-26. The
+  driver already existed but was never instantiated. It is now enabled in code;
+  the app still shows `–` until the new code is uploaded and the heartbeat sends
+  a real `batteryPct`. If the I2C scan finds no ADS1115, re-check A15/A27 wiring
+  and power before assuming the module is faulty.
 - OCR confidence uses the documented placeholder `0.9`. Money confidence is the
   real average of the selected detections.
 - `speak_text` fails honestly if the text cannot be mapped to available audio.
@@ -316,9 +326,108 @@ Thumbnail upload remains unimplemented.
 
 ---
 
+## 7b. Battery monitor fix (2026-11-26)
+
+Root cause: the ADS1115 driver class `Baterai` already existed in `main.py`
+(I2C5 A15/A27, addresses 0x48–0x4B, `maix.i2c` + `smbus` fallback), but
+`Aplikasi.__init__` explicitly set `self.baterai = None` with the comment
+"dinonaktifkan sementara untuk fokus isolasi LiDAR". The class was never
+instantiated, so:
+
+- `bar_atas()` never drew the battery indicator;
+- `gambar_deteksi()` never called `perbarui()`;
+- `_cloud_baterai()` always returned `None` → Firestore `batteryPct: null`;
+- the Flutter app correctly rendered `–`.
+
+Changes (device repo only):
+
+- `device/main.py`: added `ENABLE_BATERAI = True` next to `ENABLE_LIDAR`;
+  replaced `self.baterai = None` with a guarded `Baterai(self.audio)` init so an
+  I2C failure cannot crash offline operation; replaced the hardcoded `battery:
+  85` fallback in `/health` with `None`.
+- `device/sigap_api_server.py`: replaced the same hardcoded `battery: 85`
+  fallback with `None`.
+- No change to `_cloud_baterai()`, `sigap_cloud.py`, pinout, models, timing, or
+  the Flutter repo.
+
+Verification done on PC:
+
+- `python -m py_compile device/main.py device/sigap_api_server.py` — PASS.
+- `python tools/periksa_main.py device/main.py` — clean.
+- Pure-logic test (fake bus, no hardware): `KURVA_LIPO` conversion and
+  `Aplikasi._cloud_baterai()` clamp/None behavior — all cases PASS.
+
+Still required on the device (cannot be done from this repo):
+
+1. Upload the two changed files via MaixVision and restart the app.
+2. Read the `BATERAI` log line: `[AKTIF] ADS1115 terdeteksi ...` (driver OK) or
+   `ADS1115 tidak terhubung` (check wiring/power/pinmux before blaming code).
+3. With Wi-Fi + device password, wait for a heartbeat and confirm
+   `devices/sigap-maixcam-01.batteryPct` is an integer; the app then shows it.
+
+Suggested commit message:
+
+```text
+fix(device): enable ADS1115 battery monitor and report real percentage
+```
+
+---
+
+## 7c. Device online verification (2026-12-10)
+
+- MaixCAM reachable at `192.168.137.80` over the saved Wi-Fi hotspot; SSH key
+  works; internet and clock are correct.
+- `device/config.py` on the device is complete (all keys pass the placeholder
+  check). Values were never printed.
+- `main.py` redeployed (MD5 `e775ef...` matches the repo); device backup:
+  `main.py.bak_20261210`. `sigap_cloud.py`, `sigap_api_server.py`,
+  `config.example.py`, and `app.yaml` already matched the repo.
+- App started (it was not running). Log shows
+  `[BATERAI] [AKTIF] ADS1115 terdeteksi ... 0x48`,
+  `[CLOUD AUTH] login OK`, `[CLOUD HEARTBEAT] OK` (boot=89).
+- `/health` returns `battery: 0` (integer). The ADS1115 is detected, but 0%
+  suggests 0 V at the divider or no battery pack; check wiring/pack before
+  trusting the value.
+
+---
+
+## 7d. OCR accuracy tuning (2026-12-10)
+
+Diukur di alat dengan harness baru `device/uji_ocr.py` (tidak ada di
+`app.yaml`), memakai pipeline OCR yang sama dengan `main.py`:
+
+| Sampel | Konfigurasi lama | Konfigurasi baru |
+|---|---|---|
+| Teks Word besar (3 baris) | petak + penajaman: akurasi kata 0,579 | adaptive/frame penuh: **0,947** |
+| Teks Word kecil (3 baris) | frame penuh: 0,316 | petak: **1,000** |
+| Menu warung (1280x720) | petak: 0,761 | petak: 0,761 (frame penuh 0,848) |
+
+Temuan:
+- Petak memenggal baris yang lebih lebar dari petak menjadi fragmen
+  (`menjadi or` + `ang yang`) - sumber utama hasil acak pada teks paragraf.
+- Penajaman adaptif (unsharp/CLAHE) menurunkan akurasi di semua sampel.
+- Model rec `ch` jauh lebih buruk untuk teks Latin (0,10-0,21) daripada `en`.
+- Skor keyakinan OCR tidak selalu sejalan dengan akurasi, jadi tidak dipakai
+  sebagai penentu tunggal.
+
+Perubahan:
+- `main.py`: pass frame penuh dulu; bila ada baris > `PETAK_W * 0,90`,
+  langsung pakai frame penuh. Selain itu petak tetap dipakai.
+- `main.py`: `PENAJAMAN_OCR = False`.
+- `main.py`: kotak OCR menyimpan field `skor` untuk analisis berikutnya.
+- `device/uji_ocr.py`: harness benchmark offline (img + teks harapan -> skor).
+
+Sudah dideploy ke alat dan aplikasi dijalankan ulang; cloud tetap OK.
+
+Masih kurang: validasi dengan foto Word asli dari pengguna, dan voting
+multi-frame untuk sisa salah baca seperti `memtantu` vs `membantu`.
+
+---
+
 ## 8. Next action
 
-**User:** fill `device_password` in the device `config.py`, turn on the saved
-Wi-Fi hotspot/router, restart the app, and report whether `[CLOUD AUTH] login OK`
-and `[CLOUD HEARTBEAT] OK` appear. Then verify `lastSeen` in the Firestore
-Console and test one `sync_now` command.
+**User:** foto ulang teks Word yang sama dengan alat dan laporkan hasil
+ucapnya; jalur OCR sekarang adaptif (frame penuh untuk baris lebar, petak
+untuk huruf kecil) dan penajaman dimatikan. Lalu tes satu deteksi uang dan
+satu perintah `sync_now`/`set_volume` dari aplikasi, dan cek wiring/pack
+ADS1115 (`/health` melaporkan `battery: 0`).
