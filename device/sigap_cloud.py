@@ -18,6 +18,7 @@ Tidak pernah ditulis ke log/Firestore: password, token, email lengkap,
 password Wi-Fi, audio, video, gambar penuh, atau lokasi.
 """
 
+import base64
 import datetime
 import importlib.util
 import json
@@ -54,6 +55,7 @@ BACKOFF_BASE_DETIK = 2
 BACKOFF_CAP_DETIK = 300
 TAHUN_MINIMAL = 2024
 BATAS_FINALISASI = 20
+BATAS_THUMBNAIL_BYTES = 200000
 
 
 def _log(tag, msg):
@@ -319,6 +321,7 @@ class SigapCloud(object):
         self._kunci_id = threading.Lock()
         self._kunci_ntp = threading.Lock()
         self._antrean = queue.Queue(maxsize=ANTREAN_MAKS)
+        self._thumbnail_slot = threading.Semaphore(1)
         self._thread_utama = None
         self._thread_upload = None
         self._id_token = None
@@ -439,8 +442,9 @@ class SigapCloud(object):
             self._antrean.put_nowait(None)
         except queue.Full:
             try:
-                self._antrean.get_nowait()
+                dibuang = self._antrean.get_nowait()
                 self._antrean.task_done()
+                self._lepas_frame(dibuang)
             except Exception:
                 pass
             try:
@@ -459,7 +463,7 @@ class SigapCloud(object):
 
     # ---------- API untuk main.py ----------
 
-    def catat_uang(self, daftar_nominal, conf=1.0, jarak_cm=None):
+    def catat_uang(self, daftar_nominal, conf=1.0, jarak_cm=None, frame=None):
         """Hook setelah YOLO sukses + bicara. Tidak pernah melempar."""
         try:
             if not daftar_nominal:
@@ -474,15 +478,16 @@ class SigapCloud(object):
                 "confidence": _clamp01(conf),
                 "distanceCm": _to_int_or_none(jarak_cm, 0, 100000),
                 "ocrText": None,
+                "frame": self._salin_frame(frame),
                 "ts": time.time(),
             })
         except Exception as e:
             _log("HOOK", "catat_uang diabaikan (%s)" % type(e).__name__)
 
-    def catat_teks(self, baris_list, conf=0.9, jarak_cm=None):
+    def catat_teks(self, baris_list, conf=0.9, jarak_cm=None, frame=None):
         """Hook setelah OCR sukses + bicara. Tidak pernah melempar."""
         try:
-            if not self._upload_text:
+            if not self._upload_text and not self._upload_thumbnails:
                 return
             baris = []
             for x in (baris_list or []):
@@ -500,14 +505,149 @@ class SigapCloud(object):
                 "currency": "IDR",
                 "confidence": _clamp01(conf),
                 "distanceCm": _to_int_or_none(jarak_cm, 0, 100000),
-                "ocrText": teks[:500],
+                "ocrText": teks[:500] if self._upload_text else None,
+                "frame": self._salin_frame(frame),
                 "ts": time.time(),
             })
         except Exception as e:
             _log("HOOK", "catat_teks diabaikan (%s)" % type(e).__name__)
 
+    def _salin_frame(self, frame):
+        """Hold at most one source frame; encoding remains in the worker."""
+        if frame is None or not self._upload_thumbnails:
+            return None
+        if not self._thumbnail_slot.acquire(False):
+            _log("MEDIA", "thumbnail dilewati; unggahan sebelumnya masih berjalan")
+            return None
+        return frame
+
+    def _lepas_frame(self, item):
+        if item and item.get("frame") is not None:
+            item["frame"] = None
+            try:
+                self._thumbnail_slot.release()
+            except Exception:
+                pass
+
+    def _siapkan_thumbnail(self, frame):
+        """Encode one small JPEG; only called by the cloud upload worker."""
+        if frame is None or not self._upload_thumbnails:
+            return None
+        tmp = None
+        try:
+            # Prefer JPEG quality tuning over reducing dimensions. OpenCV is
+            # optional on MaixCAM, so retain the native save/resize fallback.
+            try:
+                import cv2
+                import numpy as np
+
+                w, h = int(frame.width()), int(frame.height())
+                raw = frame.to_bytes()
+                pixels = np.frombuffer(raw, dtype=np.uint8)
+                if pixels.size >= w * h * 3:
+                    rgb = pixels[:w * h * 3].reshape((h, w, 3))
+                    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                    qualities = (90, 82, 74, 66, 58, 50, 42, 35)
+                    for quality in qualities:
+                        ok, encoded = cv2.imencode(
+                            ".jpg", bgr,
+                            [int(cv2.IMWRITE_JPEG_QUALITY), quality],
+                        )
+                        if ok:
+                            data = encoded.tobytes()
+                            if (len(data) <= BATAS_THUMBNAIL_BYTES
+                                    and data.startswith(b"\xff\xd8")
+                                    and data.endswith(b"\xff\xd9")):
+                                _log("MEDIA", "JPEG %dx%d quality=%d size=%d B"
+                                     % (w, h, quality, len(data)))
+                                return data
+
+                    # Only reduce resolution after trying lower JPEG quality
+                    # at the camera's native dimensions.
+                    current = bgr
+                    for _ in range(5):
+                        w = max(96, int(current.shape[1] * 0.85))
+                        h = max(72, int(current.shape[0] * 0.85))
+                        current = cv2.resize(
+                            current, (w, h), interpolation=cv2.INTER_AREA)
+                        ok, encoded = cv2.imencode(
+                            ".jpg", current,
+                            [int(cv2.IMWRITE_JPEG_QUALITY), 50],
+                        )
+                        if ok:
+                            data = encoded.tobytes()
+                            if len(data) <= BATAS_THUMBNAIL_BYTES:
+                                _log("MEDIA", "JPEG fallback %dx%d size=%d B"
+                                     % (w, h, len(data)))
+                                return data
+            except Exception as e:
+                _log("MEDIA", "encoder JPEG kualitas tidak tersedia (%s); fallback"
+                     % type(e).__name__)
+
+            # Maix image exposes save()/resize() on the deployed firmware.
+            # Fallback when OpenCV/numpy are unavailable. Dimensions are reduced
+            # progressively and every result is checked against the 200 KB
+            # device limit. Firestore Rules must be updated to match.
+            tmp = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               ".sigap_thumbnail.jpg")
+            img = frame
+            for _ in range(12):
+                if not hasattr(img, "save"):
+                    break
+                img.save(tmp)
+                with open(tmp, "rb") as f:
+                    data = f.read(BATAS_THUMBNAIL_BYTES + 1)
+                if (len(data) <= BATAS_THUMBNAIL_BYTES and data.startswith(b"\xff\xd8")
+                        and data.endswith(b"\xff\xd9")):
+                    return data
+                try:
+                    w, h = int(img.width()), int(img.height())
+                    if w <= 320 or h <= 240:
+                        break
+                    # Smaller steps preserve substantially more detail than
+                    # the previous 25% reduction on each pass.
+                    img = img.resize(max(320, int(w * 0.90)),
+                                     max(240, int(h * 0.90)))
+                except Exception:
+                    break
+        except Exception as e:
+            _log("MEDIA", "thumbnail gagal dibuat (%s)" % type(e).__name__)
+        finally:
+            if tmp:
+                try:
+                    os.remove(tmp)
+                except Exception:
+                    pass
+        return None
+
+    def _commit_deteksi(self, det_id, fields, media_bytes, heads):
+        """Create detection and optional media atomically in Firestore."""
+        database = "projects/%s/databases/(default)" % self.cfg["project_id"]
+        db = database + "/documents"
+        detection_name = "%s/devices/%s/detections/%s" % (
+            db, self.cfg["device_id"], det_id)
+        writes = [{"update": {"name": detection_name, "fields": fields},
+                   "currentDocument": {"exists": False}}]
+        if media_bytes:
+            media_name = "%s/devices/%s/media/%s" % (
+                db, self.cfg["device_id"], det_id)
+            media_fields = {
+                "mediaId": {"stringValue": det_id},
+                "bytes": {"stringValue": base64.b64encode(
+                    media_bytes).decode("ascii")},
+                "mime": {"stringValue": "image/jpeg"},
+                "size": {"integerValue": str(len(media_bytes))},
+                "createdAt": _timestamp_value(_sekarang_dt()),
+            }
+            writes.append({"update": {"name": media_name,
+                                      "fields": media_fields},
+                           "currentDocument": {"exists": False}})
+        url = "%s/%s/documents:commit" % (FIRESTORE_BASE, database)
+        return self.http.post(url, {"writes": writes}, heads)
+
     def _masukkan(self, item):
         if self._stop.is_set():
+            self._lepas_frame(item)
             return
         try:
             self._antrean.put_nowait(item)
@@ -515,13 +655,15 @@ class SigapCloud(object):
         except queue.Full:
             pass
         try:
-            self._antrean.get_nowait()
+            dibuang = self._antrean.get_nowait()
             self._antrean.task_done()
+            self._lepas_frame(dibuang)
         except Exception:
             pass
         try:
             self._antrean.put_nowait(item)
         except Exception:
+            self._lepas_frame(item)
             _log("QUEUE", "antrean penuh; deteksi dibuang")
 
     # ---------- auth ----------
@@ -731,6 +873,13 @@ class SigapCloud(object):
         if not self._tahun_waras(ts):
             ts = now
         dt = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc)
+        thumbnail = None
+        if self._upload_thumbnails and item.get("frame") is not None:
+            thumbnail = self._siapkan_thumbnail(item.get("frame"))
+        with self._kunci_id:
+            self._upload_counter = (self._upload_counter + 1) % 10000
+            det_id = "det_%d_%04d" % (
+                int(now * 1000), self._upload_counter)
         fields = {
             "type": {"stringValue": item["type"]},
             "amount": ({"integerValue": str(int(item["amount"]))}
@@ -745,25 +894,28 @@ class SigapCloud(object):
             "ocrText": ({"stringValue": str(item["ocrText"])[:500]}
                         if item.get("ocrText") is not None
                         else {"nullValue": None}),
-            "thumbnailId": {"nullValue": None},
+            "thumbnailId": ({"stringValue": det_id} if thumbnail
+                             else {"nullValue": None}),
             "validationStatus": {"stringValue": "pending"},
             "createdAt": _timestamp_value(dt),
         }
-        with self._kunci_id:
-            self._upload_counter = (self._upload_counter + 1) % 10000
-            det_id = "det_%d_%04d" % (
-                int(now * 1000), self._upload_counter)
         parent = _doc_name(self.cfg["project_id"], self.cfg["device_id"],
                            "detections")
-        url = "%s/%s?documentId=%s" % (
-            FIRESTORE_BASE, parent, quote(det_id, safe=""))
         try:
-            code, text = self.http.post(url, {"fields": fields}, heads)
+            if thumbnail:
+                code, text = self._commit_deteksi(det_id, fields,
+                                                  thumbnail, heads)
+            else:
+                url = "%s/%s?documentId=%s" % (
+                    FIRESTORE_BASE, parent, quote(det_id, safe=""))
+                code, text = self.http.post(url, {"fields": fields}, heads)
         except Exception as e:
             _log("UPLOAD", "gagal koneksi (%s)" % type(e).__name__)
             return
         if code in (200, 201):
-            _log("UPLOAD", "%s OK" % item.get("type"))
+            _log("UPLOAD", "%s OK%s" % (
+                item.get("type"),
+                " + thumbnail %d B" % len(thumbnail) if thumbnail else ""))
             return
         if code == 409:
             return
@@ -987,6 +1139,7 @@ class SigapCloud(object):
             except Exception as e:
                 _log("UPLOAD", "error (%s)" % type(e).__name__)
             finally:
+                self._lepas_frame(item)
                 try:
                     self._antrean.task_done()
                 except Exception:

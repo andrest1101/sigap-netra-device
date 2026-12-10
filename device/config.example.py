@@ -37,6 +37,7 @@ CONFIG = {
     # `settings.uploadText` di dokumen device juga true.
     "upload_text": False,
 
-    # Thumbnail belum diimplementasikan pada fase ini.
+    # Privasi: aktifkan hanya setelah persetujuan eksplisit di aplikasi.
+    # Firebase devices/{deviceId}.settings.uploadThumbnails juga harus true.
     "upload_thumbnails": False,
 }
